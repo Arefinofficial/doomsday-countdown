@@ -210,9 +210,10 @@
          opacity, so a poster can never be stranded invisible by a missed
          load event or a stopped watchdog (the old .ld gating hid the
          Fantastic Four: First Steps poster on the owner's phone). The
-         .ld fade-in is decoration only; .bad — applied only after a
-         confirmed load failure AND a failed retry — is the one hiding
-         path, and it leaves the typography fallback underneath showing. */
+         .ld fade-in is decoration only; .bad — applied only after
+         repeated confirmed load failures with spaced retries in
+         between — is the one hiding path, and it leaves the typography
+         fallback underneath showing. */
       .poster img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transition:transform .5s ease;z-index:1}
       .poster img.ld{animation:imgIn .5s ease}
       .poster img.instant,.dposter img.instant{animation:none}
@@ -745,13 +746,26 @@
         function pad(n) { return (n < 10 ? '0' : '') + n; }
         // Official poster <img> over a typography fallback layer, so a
         // missing file never leaves a blank box. The one blocked title
-        // (noPoster) renders the typography fallback only. Images load
-        // EAGERLY and are visible by default (no opacity gating); the
-        // watchdog in settleImgs() below only handles failures, retrying
-        // a broken poster once before leaving the fallback showing.
-        function posterImg(it) {
+        // (noPoster) renders the typography fallback only. Images are
+        // visible by default (no opacity gating); the watchdog in
+        // settleImgs() below only handles failures. Load priority is
+        // deliberate: the deck's front poster loads eager with
+        // fetchpriority="high", the deck's back poster eager, and every
+        // rail poster lazy. An earlier build fired all 42 posters
+        // eagerly at once; on a slow phone connection (the owner opening
+        // the page inside Facebook Lite at well under 1 KB/s) that flood
+        // of simultaneous requests starved every single one — requests
+        // stalled or timed out, the single retry stalled too, and not
+        // one poster ever arrived, while the audit's fast browser loaded
+        // them all and reported nothing wrong. Lazy rail posters are
+        // safe now that no class gates a poster's visibility: each one
+        // simply appears when it lands, and the typography fallback
+        // holds its place until then.
+        function posterImg(it, mode) {
           if (it.noPoster) return '';
-          return '<img src="assets/posters/' + it.id + '.jpg" alt="' + esc(it.t) + ' (' + it.y + ') official poster" loading="eager" decoding="async" width="342" height="513" draggable="false" />';
+          var load = mode === 'high' ? 'loading="eager" fetchpriority="high"'
+            : mode === 'eager' ? 'loading="eager"' : 'loading="lazy"';
+          return '<img src="assets/posters/' + it.id + '.jpg" alt="' + esc(it.t) + ' (' + it.y + ') official poster" ' + load + ' decoding="async" width="342" height="513" draggable="false" />';
         }
         /* Poster failure-watch: poster <img>s are VISIBLE BY DEFAULT in
            CSS — no class gates their opacity — so a poster can never be
@@ -759,30 +773,83 @@
            a poisoned cache entry (the old .ld-gating did exactly that to
            Fantastic Four: First Steps on the owner's phone, and its
            16-run sweep gave up after ~10s while far-down-rail posters
-           were still fetching on a slow connection). The watchdog's only
-           job now is failure handling: an image that errors retries once
-           with a FRESH cache-busting token (cb=8 — not a token any older
-           build used, whose failure may itself be cached), and only a
-           confirmed second failure marks it .bad (invisible), leaving
-           the typography fallback underneath showing: a card is never a
-           blank box. The .ld fade-in is pure decoration — if it never
-           fires, the poster still shows. The sweep runs until every
-           registered poster has settled (loaded or failed), up to ~31s,
-           and page scrolls re-arm it so late posters get checked too. */
+           were still fetching on a slow connection). The watchdog's job
+           is failure handling, and it no longer gives up after a single
+           retry: on the owner's slow in-app-browser connection the first
+           retry raced the same saturated link and failed with everything
+           else, stranding every poster on its fallback. A failed poster
+           now retries up to 4 times, each attempt spaced further apart
+           (0.9s, 1.8s, 2.7s, 3.6s) so it lands after the initial rush
+           has drained, and each with a FRESH cache-busting token
+           (cb=9–12 — no token an older build used, whose failure may
+           itself be cached). Only after all retries fail is the poster
+           marked .bad (invisible), leaving the typography fallback
+           underneath showing: a card is never a blank box. Even then it
+           is not final: a .bad poster that scrolls back into view after
+           a 20s cooldown, or any .bad poster when the browser reports
+           it is back online, is revived and fetched again from the plain
+           URL — the page heals itself when the connection recovers. The
+           .ld fade-in is pure decoration — if it never fires, the poster
+           still shows. The sweep runs until every registered poster has
+           settled (loaded or failed), up to ~31s, and page scrolls
+           re-arm it so late posters get checked too. */
         var imgWatch = [];
         var sweepTimer = 0, sweepRuns = 0, sweepTotal = 0;
-        function failImg(rec) {
-          var img = rec.img;
-          if (rec.tries >= 1) { img.classList.add('bad'); rec.done = true; return; }
-          rec.tries++;
+        var MAX_TRIES = 4;
+        function findRec(img) {
+          for (var i = 0; i < imgWatch.length; i++) { if (imgWatch[i].img === img) return imgWatch[i]; }
+          return null;
+        }
+        function scheduleRetry(rec) {
+          if (rec.done || rec.waiting) return;
+          if (rec.tries >= MAX_TRIES) {
+            rec.img.classList.add('bad');
+            rec.badAt = Date.now();
+            rec.done = true;
+            watchBad(rec.img);
+            return;
+          }
+          rec.waiting = true;
+          window.setTimeout(function () {
+            rec.waiting = false;
+            if (rec.done || !rec.img.isConnected) return;
+            rec.tries++;
+            rec.img.classList.remove('bad');
+            rec.img.src = rec.img.getAttribute('src').split('?')[0] + '?cb=' + (8 + rec.tries);
+            armSweep();
+          }, 900 * (rec.tries + 1));
+        }
+        function failImg(rec) { scheduleRetry(rec); }
+        function reviveImg(img) {
+          var rec = findRec(img);
+          if (!rec || !img.isConnected) return;
+          rec.tries = 0; rec.done = false; rec.waiting = false; rec.badAt = 0;
           img.classList.remove('bad');
-          img.src = img.getAttribute('src').split('?')[0] + '?cb=8';
+          img.src = img.getAttribute('src').split('?')[0];
+          armSweep();
+        }
+        var badObserver = null;
+        function watchBad(img) {
+          if (!('IntersectionObserver' in window)) return;
+          if (!badObserver) {
+            badObserver = new IntersectionObserver(function (entries) {
+              entries.forEach(function (en) {
+                if (!en.isIntersecting) return;
+                var rec = findRec(en.target);
+                if (rec && Date.now() - (rec.badAt || 0) >= 20000) {
+                  badObserver.unobserve(en.target);
+                  reviveImg(en.target);
+                }
+              });
+            }, { rootMargin: '300px' });
+          }
+          badObserver.observe(img);
         }
         function checkImg(rec) {
           var img = rec.img;
           if (!img.isConnected || rec.done) return 0;
           if (img.complete && img.naturalWidth > 0) { img.classList.add('ld', 'instant'); rec.done = true; return 0; }
-          if (img.complete && img.naturalWidth === 0) { failImg(rec); return rec.done ? 0 : 1; }
+          if (img.complete && img.naturalWidth === 0) { scheduleRetry(rec); return rec.done ? 0 : 1; }
           return 1;
         }
         function sweepImgs() {
@@ -815,6 +882,14 @@
           if (sweepTimer || sweepTotal > 240) return;
           for (var i = 0; i < imgWatch.length; i++) { if (!imgWatch[i].done) { armSweep(); break; } }
         }, { passive: true });
+        /* Connection recovered: give every poster that gave up another
+           chance immediately instead of waiting for it to be scrolled
+           back into view. */
+        window.addEventListener('online', function () {
+          imgWatch.slice().forEach(function (rec) {
+            if (rec.img.classList.contains('bad')) reviveImg(rec.img);
+          });
+        });
         function posterFallback(it) {
           return '<div class="pfb" aria-hidden="true"><span class="py">' + it.y + '</span><span class="pt">' + esc(it.t) + '</span></div>';
         }
@@ -1204,7 +1279,7 @@
 
         function deckCardHTML(entry) {
           var it = entry.it, w = isWatched(it);
-          return '<div class="dposter">' + posterFallback(it) + posterImg(it) +
+          return '<div class="dposter">' + posterFallback(it) + posterImg(it, 'high') +
             '<span class="pyr">' + it.y + '</span>' +
             '<span class="step-n">Step ' + pad(entry.step) + '</span>' +
             '<span class="stamp stamp-yes" aria-hidden="true">Watched</span>' +
@@ -1265,7 +1340,7 @@
                  its poster's reveal and fed the swipe flicker. */
               if (deckBackKey !== nxt.it.id) {
                 deckBackKey = nxt.it.id;
-                deckBack.innerHTML = '<div class="dposter">' + posterFallback(nxt.it) + posterImg(nxt.it) + '</div>';
+                deckBack.innerHTML = '<div class="dposter">' + posterFallback(nxt.it) + posterImg(nxt.it, 'eager') + '</div>';
                 settleImgs(deckBack);
               }
             } else { deckBack.hidden = true; deckBackKey = ''; }
